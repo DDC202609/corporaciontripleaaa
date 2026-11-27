@@ -2162,8 +2162,11 @@ def dashboard():
     for sale in sales:
         cost=costo_consolidado(c,sale['vehiculo_id'])
         value=float(sale.get('precio') or 0)
-        model=(sale.get('modelo') or 'Sin modelo').strip() or 'Sin modelo'
-        model_entry=models.setdefault(model,{'modelo':model,'cantidad':0,'costo':0.0,'venta':0.0})
+        # El modelo se consolida sin importar cómo se haya digitado en la
+        # ficha histórica: TACOMA, Tacoma y " tacoma " son el mismo modelo.
+        model=' '.join((sale.get('modelo') or 'Sin modelo').strip().split()) or 'Sin modelo'
+        model_key=model.casefold()
+        model_entry=models.setdefault(model_key,{'modelo':model.upper(),'cantidad':0,'costo':0.0,'venta':0.0})
         brand=(sale.get('marca') or 'Sin marca').strip() or 'Sin marca'
         # Las marcas históricas pueden estar cargadas como Toyota, TOYOTA o
         # toyota. La agrupación comercial debe tratarlas como una sola marca.
@@ -4397,6 +4400,86 @@ def exportar_reporte_ventas_excel():
     suffix=f'{desde or "inicio"}_a_{hasta or "hoy"}'
     return send_file(archivo_excel_ventas(filas_reporte_ventas(desde,hasta)),as_attachment=True,
         download_name=f'reporte_ventas_{suffix}.xlsx',mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+
+def filas_reporte_ventas_detalle_pagos(desde,hasta):
+    """Una línea por pago para que el cobro de cada venta sea auditable."""
+    c=db()
+    try:
+        sql='''SELECT ve.id venta_id,ve.numero_transaccion,ve.fecha fecha_venta,ve.factura,ve.precio precio_venta,
+            v.vin,v.marca,v.modelo,v.anio,cl.nombre cliente_nombre,ven.nombre vendedor_nombre,
+            pv.id pago_id,pv.fecha fecha_pago,pv.tipo_pago,pv.banco,pv.referencia,pv.monto,
+            COALESCE(NULLIF(pv.financiera_nombre,''),fc.nombre) financiera_nombre,
+            vc.vin vin_recibido_cambio
+            FROM ventas ve
+            JOIN vehiculos v ON v.id=ve.vehiculo_id
+            LEFT JOIN clientes cl ON cl.id=ve.cliente_id
+            LEFT JOIN vendedores ven ON ven.id=ve.vendedor_id
+            LEFT JOIN pagos_venta pv ON pv.venta_id=ve.id
+            LEFT JOIN clientes fc ON fc.id=pv.financiera_cliente_id
+            LEFT JOIN vehiculos vc ON vc.id=pv.vehiculo_recibido_id
+            WHERE 1=1'''
+        args=[]
+        if desde:
+            sql+=' AND ve.fecha>=?'; args.append(desde)
+        if hasta:
+            sql+=' AND ve.fecha<=?'; args.append(hasta)
+        rows=[]
+        for row in c.execute(sql+' ORDER BY COALESCE(ve.correlativo,0) DESC,ve.id DESC,pv.id ASC',args).fetchall():
+            item=dict(row)
+            if not item['pago_id']:
+                item.update(tipo_pago='Sin pago registrado',fecha_pago=None,monto=None,banco=None,referencia=None,financiera_nombre=None,vin_recibido_cambio=None)
+            rows.append(item)
+        return rows
+    finally:
+        c.close()
+
+def archivo_excel_ventas_detalle_pagos(rows):
+    headers=['No. transacción','Fecha venta','Factura','Cliente','Vendedor','VIN','Marca','Modelo','Año','Precio venta','Fecha pago','Tipo de pago','Banco','Financiera','Referencia','Monto del pago','VIN recibido en cambio']
+    columns=['numero_transaccion','fecha_venta','factura','cliente_nombre','vendedor_nombre','vin','marca','modelo','anio','precio_venta','fecha_pago','tipo_pago','banco','financiera_nombre','referencia','monto','vin_recibido_cambio']
+    def col(index):
+        text=''
+        while index:
+            index,remainder=divmod(index-1,26); text=chr(65+remainder)+text
+        return text
+    def cell(reference,value,style=None,numeric=False):
+        style_attr=f' s="{style}"' if style is not None else ''
+        if numeric and value is not None:
+            return f'<c r="{reference}"{style_attr}><v>{float(value)}</v></c>'
+        safe=xml_escape(str(value if value not in (None,'') else '—'))
+        return f'<c r="{reference}"{style_attr} t="inlineStr"><is><t>{safe}</t></is></c>'
+    lines=['<row r="1">'+''.join(cell(f'{col(index)}1',value,1) for index,value in enumerate(headers,1))+'</row>']
+    for row_number,row in enumerate(rows,2):
+        lines.append('<row r="'+str(row_number)+'">'+''.join(cell(f'{col(index)}{row_number}',row.get(key),2 if key in {'precio_venta','monto'} else None,key in {'anio','precio_venta','monto'}) for index,key in enumerate(columns,1))+'</row>')
+    last_column=col(len(columns)); last_row=max(1,len(rows)+1)
+    widths=(18,15,16,28,24,22,15,18,10,16,15,18,20,24,20,18,24)
+    sheet='<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews><sheetFormatPr defaultRowHeight="15"/><cols>'+''.join(f'<col min="{index}" max="{index}" width="{width}" customWidth="1"/>' for index,width in enumerate(widths,1))+'</cols><sheetData>'+''.join(lines)+f'</sheetData><autoFilter ref="A1:{last_column}{last_row}"/></worksheet>'
+    styles_xml='<?xml version="1.0" encoding="UTF-8" standalone="yes"?><styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><numFmts count="1"><numFmt numFmtId="164" formatCode="&quot;L&quot; #,##0.00"/></numFmts><fonts count="2"><font><sz val="11"/><name val="Calibri"/></font><font><b/><color rgb="FFFFFFFF"/><sz val="11"/><name val="Calibri"/></font></fonts><fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="solid"><fgColor rgb="FF175CD3"/><bgColor indexed="64"/></patternFill></fill></fills><borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellXfs count="3"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/><xf numFmtId="0" fontId="1" fillId="1" borderId="0" applyFont="1" applyFill="1"/><xf numFmtId="164" fontId="0" fillId="0" borderId="0" applyNumberFormat="1"/></cellXfs></styleSheet>'
+    output=io.BytesIO()
+    with zipfile.ZipFile(output,'w',zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr('[Content_Types].xml','<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/></Types>')
+        archive.writestr('_rels/.rels','<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>')
+        archive.writestr('xl/workbook.xml','<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Detalle de pagos" sheetId="1" r:id="rId1"/></sheets></workbook>')
+        archive.writestr('xl/_rels/workbook.xml.rels','<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>')
+        archive.writestr('xl/styles.xml',styles_xml); archive.writestr('xl/worksheets/sheet1.xml',sheet)
+    output.seek(0); return output
+
+@app.get('/api/reportes/ventas-detalle-pagos')
+def reporte_ventas_detalle_pagos():
+    error=validar_acceso_reporte_ventas()
+    if error: return jsonify(error=error),403
+    desde,hasta,error=parametros_reporte_ventas()
+    if error: return jsonify(error=error),400
+    return jsonify(filas_reporte_ventas_detalle_pagos(desde,hasta))
+
+@app.get('/api/reportes/ventas-detalle-pagos/exportar')
+def exportar_reporte_ventas_detalle_pagos_excel():
+    error=validar_acceso_reporte_ventas()
+    if error: return jsonify(error=error),403
+    desde,hasta,error=parametros_reporte_ventas()
+    if error: return jsonify(error=error),400
+    suffix=f'{desde or "inicio"}_a_{hasta or "hoy"}'
+    return send_file(archivo_excel_ventas_detalle_pagos(filas_reporte_ventas_detalle_pagos(desde,hasta)),as_attachment=True,
+        download_name=f'ventas_detalle_pagos_{suffix}.xlsx',mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
 
 @app.get('/api/reportes/combustible')
 def reporte_combustible_por_vehiculo():
