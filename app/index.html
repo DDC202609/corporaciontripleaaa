@@ -195,6 +195,15 @@ go=function(id,b){
   if(id==='inventoryQuery')void loadInventoryScreen();
 };
 setInventoryStatus=function(status){inventoryStatus=status;void loadInventoryScreen()};
+/* Consulta de inventario: proveedor y exportación conservan exactamente los
+   mismos filtros que el usuario está viendo en pantalla. */
+let inventoryToolbar=$('inventorySearch')?.closest('.toolbar');
+if(inventoryToolbar&&!$('inventoryProvider'))inventoryToolbar.insertAdjacentHTML('beforeend','<select id="inventoryProvider" onchange="renderInventoryQuery()"><option value="">Todos los proveedores</option></select><button class="btn2" type="button" onclick="exportInventoryQueryExcel()">Exportar a Excel</button>');
+const loadInventoryScreenWithProvider=loadInventoryScreen;
+loadInventoryScreen=async function(){await loadInventoryScreenWithProvider();fillInventorySelect('inventoryProvider','proveedor_nombre','Todos los proveedores');renderInventoryQuery()};
+const renderInventoryQueryWithProvider=renderInventoryQuery;
+renderInventoryQuery=function(){let provider=$('inventoryProvider')?.value||'';if(!provider)return renderInventoryQueryWithProvider();let allRows=inventoryRows;inventoryRows=allRows.filter(row=>String(row.proveedor_nombre||'').trim()===provider);try{return renderInventoryQueryWithProvider()}finally{inventoryRows=allRows}};
+function exportInventoryQueryExcel(){let params=new URLSearchParams(),values={buscar:$('inventorySearch')?.value||'',marca:$('inventoryBrand')?.value||'',modelo:$('inventoryModel')?.value||'',tipo:$('inventoryType')?.value||'',predio:$('inventoryPredio')?.value||'',taller:$('inventoryWorkshop')?.value||'',proveedor:$('inventoryProvider')?.value||'',estatus:inventoryStatus||''};Object.entries(values).forEach(([key,value])=>{if(String(value).trim())params.set(key,String(value).trim())});window.location.assign('/api/inventario/exportar'+(params.toString()?'?'+params.toString():''))}
 
 // Módulo contable y caja: consulta los asientos generados automáticamente por
 // adquisiciones y ventas, junto con sus CxP, CxC y movimientos de fondos.

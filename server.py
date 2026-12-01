@@ -4033,8 +4033,7 @@ def put_informacion_vehiculo(item_id):
         c.close(); return jsonify(error='Esta información de vehículo ya existe.'),409
     c.close(); return jsonify(ok=True)
 
-@app.get('/api/inventario')
-def get_inventario():
+def filas_inventario():
     c=db(); rows=c.execute('''SELECT v.*,a.fecha fecha_compra,p.nombre proveedor_nombre
         FROM vehiculos v LEFT JOIN adquisiciones a ON a.vehiculo_id=v.id
         LEFT JOIN proveedores p ON p.id=a.proveedor_id ORDER BY v.id DESC''').fetchall()
@@ -4046,7 +4045,60 @@ def get_inventario():
         margin=price-cost if price else 0
         vehicle.update(costo_total=cost,precio_consulta=price,margen=margin,margen_pct=(margin/price*100 if price else 0),taller=workshop['taller'] if workshop and vehicle['estado']=='En Taller' else None,es_consignacion=vehicle.get('tipo_compra')=='Consignación',valor_consignado=float(vehicle.get('precio_compra') or 0))
         result.append(vehicle)
-    c.close(); return jsonify(result)
+    c.close(); return result
+
+@app.get('/api/inventario')
+def get_inventario():
+    return jsonify(filas_inventario())
+
+def filas_inventario_filtradas(filtros):
+    def value(row,key): return str(row.get(key) or '').strip()
+    term=(filtros.get('buscar') or '').strip().casefold()
+    exact={'marca':'marca','modelo':'modelo','tipo':'tipo_vehiculo','predio':'ubicacion','taller':'taller','proveedor':'proveedor_nombre','estatus':'estado'}
+    rows=[]
+    for row in filas_inventario():
+        if term and term not in ' '.join(value(row,key) for key in ('vin','placa','marca','modelo')).casefold(): continue
+        if any(filtros.get(param) and value(row,key)!=filtros[param] for param,key in exact.items()): continue
+        rows.append(row)
+    return rows
+
+def archivo_excel_inventario(rows):
+    headers=['VIN','Placa','Marca','Modelo','Versión','Color','Año','Fecha adquisición','Proveedor','Tipo de compra','Estatus','Taller','Predio','Costo total','Precio de venta','Margen','Margen %']
+    columns=['vin','placa','marca','modelo','version','color','anio','fecha_compra','proveedor_nombre','tipo_compra','estado','taller','ubicacion','costo_total','precio_consulta','margen','margen_pct']
+    def col(index):
+        text=''
+        while index:index,remainder=divmod(index-1,26);text=chr(65+remainder)+text
+        return text
+    def cell(reference,value,style=None,numeric=False):
+        attribute=f' s="{style}"' if style is not None else ''
+        if numeric:return f'<c r="{reference}"{attribute}><v>{float(value or 0)}</v></c>'
+        safe=xml_escape(str(value if value not in (None,'') else '—'));return f'<c r="{reference}"{attribute} t="inlineStr"><is><t>{safe}</t></is></c>'
+    numeric={'anio','costo_total','precio_consulta','margen','margen_pct'}; currency={'costo_total','precio_consulta','margen'}
+    lines=['<row r="1">'+''.join(cell(f'{col(index)}1',label,1) for index,label in enumerate(headers,1))+'</row>']
+    for row_number,row in enumerate(rows,2):
+        cells=[]
+        for index,key in enumerate(columns,1):
+            value=row.get(key); style=2 if key in currency else 3 if key=='margen_pct' else None
+            if key=='margen_pct': value=float(value or 0)/100
+            cells.append(cell(f'{col(index)}{row_number}',value,style,key in numeric))
+        lines.append(f'<row r="{row_number}">'+''.join(cells)+'</row>')
+    last_column,last_row=col(len(columns)),max(1,len(rows)+1)
+    widths=(22,14,15,18,16,14,10,16,26,16,16,22,18,16,16,16,12)
+    sheet='<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews><sheetFormatPr defaultRowHeight="15"/><cols>'+''.join(f'<col min="{index}" max="{index}" width="{width}" customWidth="1"/>' for index,width in enumerate(widths,1))+'</cols><sheetData>'+''.join(lines)+f'</sheetData><autoFilter ref="A1:{last_column}{last_row}"/></worksheet>'
+    styles='<?xml version="1.0" encoding="UTF-8" standalone="yes"?><styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><numFmts count="2"><numFmt numFmtId="164" formatCode="&quot;L&quot; #,##0.00"/><numFmt numFmtId="165" formatCode="0.00%"/></numFmts><fonts count="2"><font><sz val="10"/><name val="Calibri"/></font><font><b/><color rgb="FFFFFFFF"/><sz val="10"/><name val="Calibri"/></font></fonts><fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="solid"><fgColor rgb="FF175CD3"/><bgColor indexed="64"/></patternFill></fill></fills><borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellXfs count="4"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/><xf numFmtId="0" fontId="1" fillId="1" borderId="0" applyFont="1" applyFill="1"/><xf numFmtId="164" fontId="0" fillId="0" borderId="0" applyNumberFormat="1"/><xf numFmtId="165" fontId="0" fillId="0" borderId="0" applyNumberFormat="1"/></cellXfs></styleSheet>'
+    output=io.BytesIO()
+    with zipfile.ZipFile(output,'w',zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr('[Content_Types].xml','<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/></Types>')
+        archive.writestr('_rels/.rels','<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>')
+        archive.writestr('xl/workbook.xml','<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Inventario" sheetId="1" r:id="rId1"/></sheets></workbook>')
+        archive.writestr('xl/_rels/workbook.xml.rels','<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>')
+        archive.writestr('xl/styles.xml',styles);archive.writestr('xl/worksheets/sheet1.xml',sheet)
+    output.seek(0);return output
+
+@app.get('/api/inventario/exportar')
+def exportar_inventario_excel():
+    filtros={key:(request.args.get(key) or '').strip() for key in ('buscar','marca','modelo','tipo','predio','taller','proveedor','estatus')}
+    return send_file(archivo_excel_inventario(filas_inventario_filtradas(filtros)),as_attachment=True,download_name='consulta_inventario.xlsx',mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
 
 def conteo_inventario_payload(c, count):
     """Devuelve el comparativo de una toma física sin alterar el inventario."""
