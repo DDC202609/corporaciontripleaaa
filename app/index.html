@@ -2131,4 +2131,8 @@ function togglePurchasePettyCash(){let form=$('buyform'),field=$('purchasePettyC
 $('paymentMethod')?.addEventListener('change',togglePurchasePettyCash);
 const setPaymentMethodsWithPettyCash=setPaymentMethods;
 setPaymentMethods=function(){setPaymentMethodsWithPettyCash();togglePurchasePettyCash()};
+let partsPaymentSelect=$('partsPaymentMethod');
+if(partsPaymentSelect&&!Array.from(partsPaymentSelect.options).some(option=>option.value==='Tarjeta de Crédito'))partsPaymentSelect.insertAdjacentHTML('beforeend','<option>Tarjeta de Crédito</option>');
+let closeOtPaymentSelect=$('closeOtPaymentMethod');
+if(closeOtPaymentSelect&&!Array.from(closeOtPaymentSelect.options).some(option=>option.value==='Tarjeta de Crédito'))closeOtPaymentSelect.insertAdjacentHTML('beforeend','<option>Tarjeta de Crédito</option>');
 </script></body></html>

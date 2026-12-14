@@ -1098,6 +1098,9 @@ def init_db(sync_history=True):
     c.execute('''INSERT OR IGNORE INTO cuentas_contables
         (codigo,cuenta,tipo,grupo,naturaleza,acepta_movimiento,requiere_activo,requiere_centro_costo,activo)
         VALUES('1108','Caja chica','Activo','Activo circulante','Deudora',1,0,0,1)''')
+    c.execute('''INSERT OR IGNORE INTO cuentas_contables
+        (codigo,cuenta,tipo,grupo,naturaleza,acepta_movimiento,requiere_activo,requiere_centro_costo,activo)
+        VALUES('2105','Tarjetas de crédito por pagar','Pasivo','Pasivo circulante','Acreedora',1,0,0,1)''')
     # Planillas: las bonificaciones se presentan y contabilizan por separado
     # de las comisiones (6102) y de los sueldos/salarios.
     c.execute('''INSERT OR IGNORE INTO cuentas_contables
@@ -1233,7 +1236,7 @@ def desglose_costo_consolidado(c, vehiculo_id):
 CUENTAS_AUTOMATICAS={
     'caja_bancos':'1101','cxc':'1102','inventario_dpv':'1103',
     'inventario_taller':'1104','inventario_transito':'1105',
-    'cxp':'2101','anticipos_proveedores':'1107','caja_chica':'1108','ingresos_venta':'4101','otros_ingresos':'4190','costo_ventas':'5101'
+    'cxp':'2101','anticipos_proveedores':'1107','caja_chica':'1108','tarjeta_credito':'2105','ingresos_venta':'4101','otros_ingresos':'4190','costo_ventas':'5101'
 }
 
 def cuenta_contable_id(c, clave):
@@ -1318,8 +1321,8 @@ def validar_pago_cierre_ot(data):
     metodo=(data.get('metodo_pago') or '').strip()
     banco=(data.get('banco') or '').strip()
     referencia=(data.get('referencia') or '').strip()
-    if metodo not in ('Efectivo','Transferencia','Crédito'):
-        return None,'Seleccione Efectivo, Transferencia o Crédito como método de pago.'
+    if metodo not in ('Efectivo','Transferencia','Crédito','Tarjeta de Crédito'):
+        return None,'Seleccione Efectivo, Transferencia, Crédito o Tarjeta de Crédito como método de pago.'
     if metodo=='Transferencia' and not banco:
         return None,'Seleccione el banco desde el cual se realizó la transferencia.'
     if metodo=='Transferencia' and not referencia:
@@ -1423,7 +1426,7 @@ def contabilizar_cierre_ot(c, order, provider, valor_final, metodo_pago, banco, 
             {'cuenta_id':cuenta_contable_id(c,'cxp'),'debe':advances},
             {'cuenta_id':cuenta_contable_id(c,'anticipos_proveedores'),'haber':advances},
         ])
-    if metodo_pago!='Crédito' and remaining:
+    if metodo_pago not in ('Crédito','Tarjeta de Crédito') and remaining:
         lines.extend([
             {'cuenta_id':cuenta_contable_id(c,'cxp'),'debe':remaining},
             {'cuenta_id':cuenta_contable_id(c,'caja_chica' if es_caja_chica else 'caja_bancos'),'haber':remaining},
@@ -1437,14 +1440,19 @@ def contabilizar_cierre_ot(c, order, provider, valor_final, metodo_pago, banco, 
     if remaining and metodo_pago=='Crédito':
         c.execute('''INSERT INTO cuentas_por_pagar_ot(orden_trabajo_id,proveedor_id,fecha,monto_original,saldo,estado,metodo_pago,banco,referencia)
             VALUES(?,?,?,?,?,'Pendiente',?,?,?)''',(order['id'],provider['id'],fecha,remaining,remaining,metodo_pago,banco,referencia))
+    if remaining and metodo_pago=='Tarjeta de Crédito':
+        lines.extend([
+            {'cuenta_id':cuenta_contable_id(c,'cxp'),'debe':remaining},
+            {'cuenta_id':cuenta_contable_id(c,'tarjeta_credito'),'haber':remaining},
+        ])
     registrar_asiento(c,fecha,description,'cierre_ot',order['id'],lines,order['vehiculo_id'])
 
 def validar_pago_repuesto(data):
     metodo=(data.get('metodo_pago') or '').strip()
     banco=(data.get('banco') or '').strip()
     referencia=(data.get('referencia_pago') or '').strip()
-    if metodo not in ('Efectivo','Transferencia','Crédito'):
-        return None,'Seleccione Efectivo, Transferencia o Crédito como método de pago.'
+    if metodo not in ('Efectivo','Transferencia','Crédito','Tarjeta de Crédito'):
+        return None,'Seleccione Efectivo, Transferencia, Crédito o Tarjeta de Crédito como método de pago.'
     if metodo=='Transferencia' and not banco:
         return None,'Seleccione el banco desde el cual se realizó la transferencia.'
     # La factura es el documento obligatorio de esta compra; una referencia
@@ -1463,6 +1471,8 @@ def contabilizar_repuesto_ot(c, part_id, order, provider, total, metodo_pago, ba
         lines.append({'cuenta_id':cuenta_contable_id(c,'cxp'),'haber':value})
         c.execute('''INSERT INTO cuentas_por_pagar_repuestos_ot(repuesto_ot_id,proveedor_id,fecha,monto_original,saldo,estado,metodo_pago,banco,referencia)
             VALUES(?,?,?,?,?,'Pendiente',?,?,?)''',(part_id,provider['id'],fecha,value,value,metodo_pago,banco,referencia))
+    elif metodo_pago=='Tarjeta de Crédito':
+        lines.append({'cuenta_id':cuenta_contable_id(c,'tarjeta_credito'),'haber':value})
     else:
         lines.append({'cuenta_id':cuenta_contable_id(c,'caja_chica' if es_caja_chica else 'caja_bancos'),'haber':value})
         if es_caja_chica:
