@@ -2441,7 +2441,7 @@ def post_gasto_operativo():
             disponible=c.execute("""SELECT COALESCE(SUM(CASE WHEN tipo='Fondo' THEN monto ELSE -monto END),0)
                 FROM caja_chica_movimientos""").fetchone()[0]
             if round(float(disponible or 0),2)+0.01<total:
-                raise ValueError(f'El saldo disponible de Caja chica es {float(disponible or 0):,.2f}; no cubre este pago de {total:,.2f}.')
+                raise ValueError('No dispones de efectivo en Caja Chica.')
         if isv and not isv_cuenta:
             raise ValueError('No existe la cuenta activa 1106 · ISV Acreditable.')
         cur=c.execute('''INSERT INTO gastos_operativos(concepto_id,proveedor_id,vehiculo_id,fecha,categoria,clasificacion,proveedor,
