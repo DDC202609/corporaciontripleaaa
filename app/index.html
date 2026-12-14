@@ -2106,4 +2106,29 @@ go=function(id,button){goWithPettyCash(id,button);if(id==='pettyCash')void loadP
 accessModules.push(['caja_chica','Caja chica']);
 const accessModuleForNavigationWithPettyCash=accessModuleForNavigation;
 accessModuleForNavigation=function(id){return id==='pettyCash'?'caja_chica':accessModuleForNavigationWithPettyCash(id)};
+/* Caja chica también aplica a los desembolsos operativos de taller y compras. */
+const ensurePartsPanelWithPettyCash=ensurePartsPanel;
+ensurePartsPanel=function(){ensurePartsPanelWithPettyCash();if($('partsPettyCashField'))return;$('partsPaymentField')?.insertAdjacentHTML('afterend','<div id="partsPettyCashField" class="field hidden"><label>Pago en efectivo</label><label style="font-size:14px;font-weight:600;color:#344054"><input id="partsPettyCash" type="checkbox" style="width:auto;margin-right:7px"> ¿Sale de Caja chica?</label><div class="sub">Se rebajará del saldo disponible de Caja chica.</div></div>')};
+const togglePartsPaymentBankWithPettyCash=togglePartsPaymentBank;
+togglePartsPaymentBank=function(){togglePartsPaymentBankWithPettyCash();let cash=$('partsPaymentMethod')?.value==='Efectivo';$('partsPettyCashField')?.classList.toggle('hidden',!cash);if(!cash&&$('partsPettyCash'))$('partsPettyCash').checked=false};
+const savePartsWithPettyCash=saveParts;
+saveParts=async function(event){
+  if(!selectedWorkOrder)return savePartsWithPettyCash(event);
+  event.preventDefault();let metodo_pago=$('partsPaymentMethod').value,banco=$('partsPaymentBank').value,referencia_pago=$('partsPaymentReference').value.trim();
+  if(!metodo_pago)return showNotice('Seleccione el método de pago de esta compra.','error');
+  let d=Object.fromEntries(new FormData(event.target).entries());d.proveedor_id=Number(d.proveedor_id);d.subtotal=Number(d.subtotal);d.isv=Number(d.isv||0);d.metodo_pago=metodo_pago;d.banco=banco;d.referencia_pago=referencia_pago;d.es_caja_chica=Boolean($('partsPettyCash')?.checked);
+  let r=await fetch('/api/ordenes-trabajo/'+selectedWorkOrder.id+'/repuestos',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(d)}),x=await r.json();if(!r.ok)return showNotice(x.error||'No se pudo registrar el repuesto.','error');
+  showNotice(metodo_pago==='Crédito'?'Repuesto registrado y cuenta por pagar creada.':'Repuesto, pago y partida contable registrados.');event.target.reset();event.target.elements.fecha.value=new Date().toISOString().slice(0,10);$('partsPaymentMethod').value='';$('partsPaymentBank').value='';$('partsPaymentReference').value='';if($('partsPettyCash'))$('partsPettyCash').checked=false;togglePartsPaymentBank();updatePartsTotal();await Promise.all([loadPartsHistory(),loadVeh(),dash(),loadAccounting(),loadCash(),loadPettyCash?.()]);
+};
+if(!$('closeOtPettyCashField'))$('closeOtPaymentFields')?.insertAdjacentHTML('beforeend','<div id="closeOtPettyCashField" class="field hidden"><label>Pago en efectivo</label><label style="font-size:14px;font-weight:600;color:#344054"><input id="closeOtPettyCash" type="checkbox" style="width:auto;margin-right:7px"> ¿Sale de Caja chica?</label></div>');
+const toggleOtPaymentBankWithPettyCash=toggleOtPaymentBank;
+toggleOtPaymentBank=function(){toggleOtPaymentBankWithPettyCash();let cash=$('closeOtPaymentMethod')?.value==='Efectivo';$('closeOtPettyCashField')?.classList.toggle('hidden',!cash);if(!cash&&$('closeOtPettyCash'))$('closeOtPettyCash').checked=false};
+const submitOtClosureWithPettyCash=submitOtClosure;
+submitOtClosure=async function(accion){if(!orderToClose)return;let valorFinal=Number($('closeOtFinalValue').value),metodo_pago=$('closeOtPaymentMethod').value,banco=$('closeOtPaymentBank').value,referencia=$('closeOtPaymentReference').value.trim();if(!Number.isFinite(valorFinal)||valorFinal<0)return showNotice('Ingrese un valor final válido para la OT.','error');if(!metodo_pago)return showNotice('Seleccione el método de pago de esta OT.','error');let r=await fetch('/api/ordenes-trabajo/'+orderToClose,{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({accion,valor_final:valorFinal,metodo_pago,banco,referencia,es_caja_chica:Boolean($('closeOtPettyCash')?.checked)})}),x=await r.json();if(!r.ok)return showNotice(x.error||'No se pudo cerrar la OT.','error');closeOtDecision();showNotice(metodo_pago==='Crédito'?'OT cerrada y cuenta por pagar creada.':'OT cerrada y pago contabilizado.');await Promise.all([loadVeh(),dash(),loadWorkshop(),loadAccounting(),loadCash(),loadPettyCash?.()]);if(accion==='finalizar_reparacion')openVehiclePlacement(x.vehiculo_id);else{let vehicle=await get('/api/vehiculos/'+x.vehiculo_id);$('workVin').value=vehicle.vin;await searchWorkVehicle()}};
+let purchasePaymentField=$('paymentMethod')?.closest('.field');
+if(purchasePaymentField&&!$('purchasePettyCashField'))purchasePaymentField.insertAdjacentHTML('afterend','<div id="purchasePettyCashField" class="field hidden"><label>Pago en efectivo</label><label style="font-size:14px;font-weight:600;color:#344054"><input name="es_caja_chica" type="checkbox" style="width:auto;margin-right:7px"> ¿Sale de Caja chica?</label><div class="sub">Aplica al anticipo registrado en esta adquisición.</div></div>');
+function togglePurchasePettyCash(){let form=$('buyform'),field=$('purchasePettyCashField');if(!form||!field)return;let cash=form.elements.metodo_pago.value==='Efectivo';field.classList.toggle('hidden',!cash);if(!cash)form.elements.es_caja_chica.checked=false}
+$('paymentMethod')?.addEventListener('change',togglePurchasePettyCash);
+const setPaymentMethodsWithPettyCash=setPaymentMethods;
+setPaymentMethods=function(){setPaymentMethodsWithPettyCash();togglePurchasePettyCash()};
 </script></body></html>

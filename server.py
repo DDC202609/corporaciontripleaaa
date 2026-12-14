@@ -564,6 +564,8 @@ def init_db(sync_history=True):
         c.execute('ALTER TABLE adquisiciones ADD COLUMN fecha_llegada_estimada TEXT')
     if 'contabilizada' not in acquisition_columns:
         c.execute('ALTER TABLE adquisiciones ADD COLUMN contabilizada INTEGER NOT NULL DEFAULT 1')
+    if 'es_caja_chica' not in acquisition_columns:
+        c.execute('ALTER TABLE adquisiciones ADD COLUMN es_caja_chica INTEGER NOT NULL DEFAULT 0')
     # La fecha es una proyección operativa: para importaciones siempre son
     # cuarenta días desde la adquisición. También se completa el histórico
     # para que la planificación no deje unidades antiguas fuera.
@@ -580,7 +582,7 @@ def init_db(sync_history=True):
     if 'placa_nacionalizacion' not in costing_columns:
         c.execute('ALTER TABLE costos_adquisicion ADD COLUMN placa_nacionalizacion TEXT')
     work_columns={row['name'] for row in c.execute('PRAGMA table_info(ordenes_trabajo)')}
-    for name, definition in [('correlativo','INTEGER'),('numero_ot','TEXT'),('taller','TEXT'),('tipo_reparacion','TEXT'),('valor_negociado','REAL NOT NULL DEFAULT 0'),('valor_final','REAL'),('descripcion','TEXT'),('costo_cargado','INTEGER NOT NULL DEFAULT 0'),('migracion_historica','INTEGER NOT NULL DEFAULT 0'),('metodo_pago','TEXT'),('banco_pago','TEXT'),('referencia_pago','TEXT'),('fecha_entrega_estimada','TEXT')]:
+    for name, definition in [('correlativo','INTEGER'),('numero_ot','TEXT'),('taller','TEXT'),('tipo_reparacion','TEXT'),('valor_negociado','REAL NOT NULL DEFAULT 0'),('valor_final','REAL'),('descripcion','TEXT'),('costo_cargado','INTEGER NOT NULL DEFAULT 0'),('migracion_historica','INTEGER NOT NULL DEFAULT 0'),('metodo_pago','TEXT'),('banco_pago','TEXT'),('referencia_pago','TEXT'),('es_caja_chica','INTEGER NOT NULL DEFAULT 0'),('fecha_entrega_estimada','TEXT')]:
         if name not in work_columns:
             c.execute(f'ALTER TABLE ordenes_trabajo ADD COLUMN {name} {definition}')
     existing_orders=c.execute('SELECT id FROM ordenes_trabajo WHERE correlativo IS NULL ORDER BY id').fetchall()
@@ -603,7 +605,7 @@ def init_db(sync_history=True):
         subtotal REAL NOT NULL,isv REAL NOT NULL DEFAULT 0,total REAL NOT NULL,creado_en TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
     )''')
     parts_columns={row['name'] for row in c.execute('PRAGMA table_info(repuestos_ot)')}
-    for name, definition in [('metodo_pago','TEXT'),('banco_pago','TEXT'),('referencia_pago','TEXT')]:
+    for name, definition in [('metodo_pago','TEXT'),('banco_pago','TEXT'),('referencia_pago','TEXT'),('es_caja_chica','INTEGER NOT NULL DEFAULT 0')]:
         if name not in parts_columns:
             c.execute(f'ALTER TABLE repuestos_ot ADD COLUMN {name} {definition}')
     c.execute('CREATE UNIQUE INDEX IF NOT EXISTS ux_repuestos_ot_factura ON repuestos_ot(orden_trabajo_id,factura)')
@@ -1404,7 +1406,7 @@ def registrar_anticipo_ot(c, order, monto, metodo_pago, banco, referencia, fecha
     registrar_movimiento_kardex_anticipo_ot(c,order,advance_id,value,metodo_pago,banco,referencia,fecha)
     return advance_id
 
-def contabilizar_cierre_ot(c, order, provider, valor_final, metodo_pago, banco, referencia, fecha):
+def contabilizar_cierre_ot(c, order, provider, valor_final, metodo_pago, banco, referencia, fecha, es_caja_chica=False):
     """Capitaliza el cierre, aplica anticipos y deja solo el saldo real en CxP."""
     value=round(float(valor_final or 0),2)
     if not value:
@@ -1424,10 +1426,14 @@ def contabilizar_cierre_ot(c, order, provider, valor_final, metodo_pago, banco, 
     if metodo_pago!='Crédito' and remaining:
         lines.extend([
             {'cuenta_id':cuenta_contable_id(c,'cxp'),'debe':remaining},
-            {'cuenta_id':cuenta_contable_id(c,'caja_bancos'),'haber':remaining},
+            {'cuenta_id':cuenta_contable_id(c,'caja_chica' if es_caja_chica else 'caja_bancos'),'haber':remaining},
         ])
-        medio,banco_caja=medio_caja(metodo_pago,banco)
-        registrar_movimiento_caja(c,fecha,'Pago de saldo OT',medio,banco_caja,0,remaining,description,'pago_ot',order['id'])
+        if es_caja_chica:
+            c.execute('''INSERT INTO caja_chica_movimientos(fecha,tipo,monto,descripcion,referencia)
+                VALUES(?,?,?,?,?)''',(fecha,'Gasto',remaining,description,referencia or None))
+        else:
+            medio,banco_caja=medio_caja(metodo_pago,banco)
+            registrar_movimiento_caja(c,fecha,'Pago de saldo OT',medio,banco_caja,0,remaining,description,'pago_ot',order['id'])
     if remaining and metodo_pago=='Crédito':
         c.execute('''INSERT INTO cuentas_por_pagar_ot(orden_trabajo_id,proveedor_id,fecha,monto_original,saldo,estado,metodo_pago,banco,referencia)
             VALUES(?,?,?,?,?,'Pendiente',?,?,?)''',(order['id'],provider['id'],fecha,remaining,remaining,metodo_pago,banco,referencia))
@@ -1445,7 +1451,7 @@ def validar_pago_repuesto(data):
     # bancaria adicional puede registrarse, pero no se fuerza para el repuesto.
     return (metodo,banco or None,referencia or None),None
 
-def contabilizar_repuesto_ot(c, part_id, order, provider, total, metodo_pago, banco, referencia, fecha, factura, descripcion):
+def contabilizar_repuesto_ot(c, part_id, order, provider, total, metodo_pago, banco, referencia, fecha, factura, descripcion, es_caja_chica=False):
     value=round(float(total or 0),2)
     if not value:
         return
@@ -1458,9 +1464,13 @@ def contabilizar_repuesto_ot(c, part_id, order, provider, total, metodo_pago, ba
         c.execute('''INSERT INTO cuentas_por_pagar_repuestos_ot(repuesto_ot_id,proveedor_id,fecha,monto_original,saldo,estado,metodo_pago,banco,referencia)
             VALUES(?,?,?,?,?,'Pendiente',?,?,?)''',(part_id,provider['id'],fecha,value,value,metodo_pago,banco,referencia))
     else:
-        lines.append({'cuenta_id':cuenta_contable_id(c,'caja_bancos'),'haber':value})
-        medio,banco_caja=medio_caja(metodo_pago,banco)
-        registrar_movimiento_caja(c,fecha,'Pago de repuesto OT',medio,banco_caja,0,value,description_text,'pago_repuesto_ot',part_id)
+        lines.append({'cuenta_id':cuenta_contable_id(c,'caja_chica' if es_caja_chica else 'caja_bancos'),'haber':value})
+        if es_caja_chica:
+            c.execute('''INSERT INTO caja_chica_movimientos(fecha,tipo,monto,descripcion,referencia)
+                VALUES(?,?,?,?,?)''',(fecha,'Gasto',value,description_text,referencia or None))
+        else:
+            medio,banco_caja=medio_caja(metodo_pago,banco)
+            registrar_movimiento_caja(c,fecha,'Pago de repuesto OT',medio,banco_caja,0,value,description_text,'pago_repuesto_ot',part_id)
     registrar_asiento(c,fecha,description_text,'repuesto_ot',part_id,lines,order['vehiculo_id'])
 
 def asegurar_proveedor_desde_cliente(c, cliente):
@@ -1552,9 +1562,14 @@ def contabilizar_adquisicion(c, adquisicion_id):
     inventory_key=cuenta_inventario_adquisicion(purchase)
     lineas=[{'cuenta_id':cuenta_contable_id(c,inventory_key),'debe':total}]
     if anticipo:
-        lineas.append({'cuenta_id':cuenta_contable_id(c,'caja_bancos'),'haber':anticipo})
-        medio,banco=medio_caja(purchase['metodo_pago'],purchase['banco'])
-        registrar_movimiento_caja(c,purchase['fecha'],'Anticipo de compra',medio,banco,0,anticipo,f"Adquisición a {purchase['proveedor_nombre']}",'adquisicion_anticipo',purchase['id'])
+        es_caja_chica=bool(purchase['es_caja_chica'])
+        lineas.append({'cuenta_id':cuenta_contable_id(c,'caja_chica' if es_caja_chica else 'caja_bancos'),'haber':anticipo})
+        if es_caja_chica:
+            c.execute('''INSERT INTO caja_chica_movimientos(fecha,tipo,monto,descripcion,referencia)
+                VALUES(?,?,?,?,?)''',(purchase['fecha'],'Gasto',anticipo,f"Anticipo de adquisición · {purchase['proveedor_nombre']}",None))
+        else:
+            medio,banco=medio_caja(purchase['metodo_pago'],purchase['banco'])
+            registrar_movimiento_caja(c,purchase['fecha'],'Anticipo de compra',medio,banco,0,anticipo,f"Adquisición a {purchase['proveedor_nombre']}",'adquisicion_anticipo',purchase['id'])
     if saldo:
         lineas.append({'cuenta_id':cuenta_contable_id(c,'cxp'),'haber':saldo})
         c.execute('''INSERT INTO cuentas_por_pagar(adquisicion_id,proveedor_id,fecha,monto_original,saldo,estado)
@@ -5859,13 +5874,20 @@ def put_orden_trabajo(oid):
         if error:
             c.close(); return jsonify(error=error),400
         metodo_pago,banco,referencia=pago
+        es_caja_chica=metodo_pago=='Efectivo' and d.get('es_caja_chica') in (True,1,'1','true','True','on')
         if referencia and not referencia_pago_disponible(c,referencia):
             c.close(); return jsonify(error='El número de referencia ya fue utilizado'),409
         provider=c.execute('SELECT * FROM proveedores WHERE nombre=? AND activo=1',(order['taller'],)).fetchone()
         if not provider:
             c.close(); return jsonify(error='La OT debe tener un taller/proveedor activo para registrar su pago.'),400
         fecha=datetime.now().strftime('%Y-%m-%d')
-        c.execute('UPDATE ordenes_trabajo SET metodo_pago=?,banco_pago=?,referencia_pago=? WHERE id=?',(metodo_pago,banco,referencia,oid))
+        pendiente=max(round(float(order['valor_final'] or 0)-total_anticipos_ot(c,oid),2),0)
+        if es_caja_chica and pendiente:
+            disponible=c.execute("""SELECT COALESCE(SUM(CASE WHEN tipo='Fondo' THEN monto ELSE -monto END),0)
+                FROM caja_chica_movimientos""").fetchone()[0]
+            if round(float(disponible or 0),2)+0.01<pendiente:
+                c.close(); return jsonify(error='No dispones de efectivo en Caja Chica.'),400
+        c.execute('UPDATE ordenes_trabajo SET metodo_pago=?,banco_pago=?,referencia_pago=?,es_caja_chica=? WHERE id=?',(metodo_pago,banco,referencia,int(es_caja_chica),oid))
         documento=order['numero_ot'] or f'OT-{oid}'
         existing_cost=c.execute('''SELECT id FROM costos_vehiculo WHERE vehiculo_id=? AND documento=?
             AND categoria='Mano de obra / OT' ORDER BY id DESC LIMIT 1''',(order['vehiculo_id'],documento)).fetchone()
@@ -5874,7 +5896,7 @@ def put_orden_trabajo(oid):
                 VALUES(?,?,?,?,?,?,?,?)''',(order['vehiculo_id'],fecha,order['descripcion'] or order['detalle'] or 'Trabajo de taller',
                 'Mano de obra / OT',float(order['valor_final']),provider['nombre'],documento,'Costo regularizado desde cierre de OT anterior.'))
         c.execute('UPDATE ordenes_trabajo SET costo_cargado=1 WHERE id=?',(oid,))
-        contabilizar_cierre_ot(c,order,provider,float(order['valor_final'] or 0),metodo_pago,banco,referencia,fecha)
+        contabilizar_cierre_ot(c,order,provider,float(order['valor_final'] or 0),metodo_pago,banco,referencia,fecha,es_caja_chica)
         vehicle=c.execute('SELECT estado,ubicacion FROM vehiculos WHERE id=?',(order['vehiculo_id'],)).fetchone()
         total=costo_consolidado(c,order['vehiculo_id'])
         add_movimiento(c,order['vehiculo_id'],fecha,'Regularización contable de OT',vehicle['estado'],vehicle['estado'],vehicle['ubicacion'],vehicle['ubicacion'],referencia=documento,observaciones=f'Método de pago: {metodo_pago}. Partida de cierre registrada. Costo consolidado: {total:.2f}')
@@ -5891,14 +5913,21 @@ def put_orden_trabajo(oid):
         if error:
             c.close(); return jsonify(error=error),400
         metodo_pago,banco,referencia=pago
+        es_caja_chica=metodo_pago=='Efectivo' and d.get('es_caja_chica') in (True,1,'1','true','True','on')
         if referencia and not referencia_pago_disponible(c,referencia):
             c.close(); return jsonify(error='El número de referencia ya fue utilizado'),409
         provider=c.execute('SELECT * FROM proveedores WHERE nombre=? AND activo=1',(order['taller'],)).fetchone()
         if not provider:
             c.close(); return jsonify(error='La OT debe tener un taller/proveedor activo para registrar su pago.'),400
         fecha_cierre=datetime.now().strftime('%Y-%m-%d')
-        c.execute("UPDATE ordenes_trabajo SET estado='Finalizada',valor_final=?,metodo_pago=?,banco_pago=?,referencia_pago=? WHERE id=?",(valor_final,metodo_pago,banco,referencia,oid))
-        contabilizar_cierre_ot(c,order,provider,valor_final,metodo_pago,banco,referencia,fecha_cierre)
+        pendiente=max(round(valor_final-total_anticipos_ot(c,oid),2),0)
+        if es_caja_chica and pendiente:
+            disponible=c.execute("""SELECT COALESCE(SUM(CASE WHEN tipo='Fondo' THEN monto ELSE -monto END),0)
+                FROM caja_chica_movimientos""").fetchone()[0]
+            if round(float(disponible or 0),2)+0.01<pendiente:
+                c.close(); return jsonify(error='No dispones de efectivo en Caja Chica.'),400
+        c.execute("UPDATE ordenes_trabajo SET estado='Finalizada',valor_final=?,metodo_pago=?,banco_pago=?,referencia_pago=?,es_caja_chica=? WHERE id=?",(valor_final,metodo_pago,banco,referencia,int(es_caja_chica),oid))
+        contabilizar_cierre_ot(c,order,provider,valor_final,metodo_pago,banco,referencia,fecha_cierre,es_caja_chica)
         # Una continuación no crea documentos en automático. La persona debe
         # completar la pantalla normal de nueva OT y confirmar “Generar OT”.
         nueva_ot=None
@@ -6107,14 +6136,20 @@ def post_repuesto_ot(oid):
     if error: c.close(); return jsonify(error=error),400
     metodo_pago,banco,referencia_pago=pago
     total=subtotal+isv; fecha=d.get('fecha') or datetime.now().strftime('%Y-%m-%d')
+    es_caja_chica=metodo_pago=='Efectivo' and d.get('es_caja_chica') in (True,1,'1','true','True','on')
+    if es_caja_chica:
+        disponible=c.execute("""SELECT COALESCE(SUM(CASE WHEN tipo='Fondo' THEN monto ELSE -monto END),0)
+            FROM caja_chica_movimientos""").fetchone()[0]
+        if round(float(disponible or 0),2)+0.01<round(total,2):
+            c.close(); return jsonify(error='No dispones de efectivo en Caja Chica.'),400
     try:
-        cur=c.execute('''INSERT INTO repuestos_ot(orden_trabajo_id,proveedor_id,factura,fecha,descripcion,subtotal,isv,total,metodo_pago,banco_pago,referencia_pago)
-            VALUES(?,?,?,?,?,?,?,?,?,?,?)''',(oid,proveedor_id,factura,fecha,descripcion,subtotal,isv,total,metodo_pago,banco,referencia_pago))
+        cur=c.execute('''INSERT INTO repuestos_ot(orden_trabajo_id,proveedor_id,factura,fecha,descripcion,subtotal,isv,total,metodo_pago,banco_pago,referencia_pago,es_caja_chica)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?)''',(oid,proveedor_id,factura,fecha,descripcion,subtotal,isv,total,metodo_pago,banco,referencia_pago,int(es_caja_chica)))
     except sqlite3.IntegrityError: c.close(); return jsonify(error='Esta factura ya fue registrada en la OT'),409
     c.execute('''INSERT INTO costos_vehiculo(vehiculo_id,fecha,concepto,categoria,monto,proveedor,documento,observaciones)
         VALUES(?,?,?,?,?,?,?,?)''',(order['vehiculo_id'],fecha,descripcion,'Repuestos / OT',total,provider['nombre'],factura,f'{order["numero_ot"] or "OT"}: repuesto o insumo'))
     vehicle=c.execute('SELECT estado,ubicacion FROM vehiculos WHERE id=?',(order['vehiculo_id'],)).fetchone(); total_consolidado=costo_consolidado(c,order['vehiculo_id'])
-    contabilizar_repuesto_ot(c,cur.lastrowid,order,provider,total,metodo_pago,banco,referencia_pago,fecha,factura,descripcion)
+    contabilizar_repuesto_ot(c,cur.lastrowid,order,provider,total,metodo_pago,banco,referencia_pago,fecha,factura,descripcion,es_caja_chica)
     add_movimiento(c,order['vehiculo_id'],fecha,'Repuesto cargado a OT',vehicle['estado'],vehicle['estado'],vehicle['ubicacion'],vehicle['ubicacion'],referencia=factura,observaciones=f'{order["numero_ot"] or "OT"}: {descripcion}. Método: {metodo_pago}. Costo consolidado: {total_consolidado:.2f}')
     c.commit(); c.close(); return jsonify(ok=True,total=total),201
 
@@ -6201,6 +6236,12 @@ def post_adquisicion():
         c.close(); return jsonify(error='El método de pago no corresponde a la condición del proveedor'),400
     if metodo=='Transferencia' and anticipo>0 and not banco:
         c.close(); return jsonify(error='Seleccione el banco desde donde se realizó el anticipo'),400
+    es_caja_chica=metodo=='Efectivo' and d.get('es_caja_chica') in (True,1,'1','true','True','on')
+    if es_caja_chica and anticipo>0:
+        disponible=c.execute("""SELECT COALESCE(SUM(CASE WHEN tipo='Fondo' THEN monto ELSE -monto END),0)
+            FROM caja_chica_movimientos""").fetchone()[0]
+        if round(float(disponible or 0),2)+0.01<round(anticipo,2):
+            c.close(); return jsonify(error='No dispones de efectivo en Caja Chica.'),400
     if tipo_compra not in ('Compra local','Importación','Cambio','Consignación'):
         c.close(); return jsonify(error='Seleccione un tipo de compra válido'),400
     placa_cambio=(d.get('placa_cambio') or '').strip().upper()
@@ -6219,7 +6260,7 @@ def post_adquisicion():
     except ValueError as error:
         c.close(); return jsonify(error=str(error)),400
     try:
-        cur=c.execute('''INSERT INTO adquisiciones(vehiculo_id,proveedor_id,fecha,costo_compra,anticipo,metodo_pago,condicion_pago,dias_credito,saldo,observaciones,necesita_reparacion,tipo_compra,placa_cambio,banco,fecha_llegada_estimada,contabilizada) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',(vid,pid,fecha_compra,costo,anticipo,metodo,condicion,p['dias_credito'],saldo,d.get('observaciones'),1 if d.get('necesita_reparacion') in (True,1,'1') else 0,tipo_compra,placa_cambio or None,banco or None,fecha_llegada,0 if tipo_compra=='Consignación' else 1))
+        cur=c.execute('''INSERT INTO adquisiciones(vehiculo_id,proveedor_id,fecha,costo_compra,anticipo,metodo_pago,condicion_pago,dias_credito,saldo,observaciones,necesita_reparacion,tipo_compra,placa_cambio,banco,fecha_llegada_estimada,contabilizada,es_caja_chica) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',(vid,pid,fecha_compra,costo,anticipo,metodo,condicion,p['dias_credito'],saldo,d.get('observaciones'),1 if d.get('necesita_reparacion') in (True,1,'1') else 0,tipo_compra,placa_cambio or None,banco or None,fecha_llegada,0 if tipo_compra=='Consignación' else 1,int(es_caja_chica)))
     except sqlite3.IntegrityError: c.close(); return jsonify(error='Este vehículo ya tiene una compra registrada'),409
     purchase_type=tipo_compra.lower(); repair=d.get('necesita_reparacion') in (True,1,'1')
     c.execute('UPDATE vehiculos SET precio_compra=?,proveedor=?,fecha_adquisicion=?,tipo_compra=? WHERE id=?',(costo,p['nombre'],fecha_compra,tipo_compra,vid))
