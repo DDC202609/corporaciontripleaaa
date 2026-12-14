@@ -42,7 +42,7 @@ ACCESS_MODULES=(
     ('proveedores','Proveedores'),('adquisiciones','Adquisiciones'),('taller','Taller'),('costeo','Costeo'),
     ('ventas','Ventas y cobros'),('vendedores','Vendedores'),('inventario','Consulta de inventario'),('conteo_inventario','Conteo físico de inventario'),
     ('catalogo','Catálogo contable'),('centros_costo','Centros de costo'),('cartera','Cuentas por cobrar y pagar'),('contabilidad','Contabilidad'),
-    ('caja_bancos','Caja y bancos'),('gastos','Registro de gastos'),('comisiones','Comisiones'),('planillas','Planillas'),('contratos','Contratos'),
+    ('caja_bancos','Caja y bancos'),('caja_chica','Caja chica'),('gastos','Registro de gastos'),('comisiones','Comisiones'),('planillas','Planillas'),('contratos','Contratos'),
     ('planificacion_financiera','Planificación financiera'),('planificacion_compra','Planificación de compra'),('reporte_ventas','Reporte de ventas'),('reporte_combustible','Reporte de combustible'),('reporte_ciclo_conversion','Reporte de ciclo de conversión'),('reporte_antiguedad_inventario','Reporte de antigüedad de inventario'),('auditoria','Bitácora de auditoría'),
 )
 
@@ -85,9 +85,9 @@ def init_access_control_schema():
                   (name,description,is_admin,is_system))
     profiles={row['nombre']:row['id'] for row in c.execute('SELECT id,nombre FROM perfiles')}
     all_modules={key for key,_ in ACCESS_MODULES}
-    operational={'dashboard','vehiculos','informacion_vehiculo','proveedores','adquisiciones','taller','costeo','ventas','inventario','conteo_inventario','catalogo','centros_costo','vendedores','gastos','cartera','planificacion_compra','planillas','reporte_ventas','reporte_combustible','reporte_ciclo_conversion','reporte_antiguedad_inventario'}
+    operational={'dashboard','vehiculos','informacion_vehiculo','proveedores','adquisiciones','taller','costeo','ventas','inventario','conteo_inventario','catalogo','centros_costo','vendedores','gastos','caja_chica','cartera','planificacion_compra','planillas','reporte_ventas','reporte_combustible','reporte_ciclo_conversion','reporte_antiguedad_inventario'}
     sales={'dashboard','vehiculos','ventas','vendedores','inventario','caja_bancos','comisiones'}
-    consultation={'dashboard','vehiculos','inventario','conteo_inventario','contabilidad','caja_bancos','ventas','reporte_ventas','reporte_combustible','reporte_ciclo_conversion','reporte_antiguedad_inventario'}
+    consultation={'dashboard','vehiculos','inventario','conteo_inventario','contabilidad','caja_bancos','caja_chica','ventas','reporte_ventas','reporte_combustible','reporte_ciclo_conversion','reporte_antiguedad_inventario'}
     for profile_name,allowed in (('Administrador',all_modules),('Operaciones',operational),('Ventas',sales),('Consulta',consultation)):
         profile_id=profiles.get(profile_name)
         if not profile_id: continue
@@ -163,6 +163,7 @@ def request_module(path):
     if path.startswith('/api/conteos-inventario'): return 'conteo_inventario'
     if path.startswith('/api/contabilidad'): return 'contabilidad'
     if path.startswith('/api/cuentas-por-'): return 'cartera'
+    if path.startswith('/api/caja-chica'): return 'caja_chica'
     if path.startswith('/api/caja'): return 'caja_bancos'
     if path.startswith('/api/gastos-ot'): return 'taller'
     if path.startswith('/api/gastos') or path.startswith('/api/conceptos-gasto'): return 'gastos'
@@ -824,10 +825,25 @@ def init_db(sync_history=True):
         origen_clave TEXT UNIQUE NOT NULL, creado_en TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
     )''')
     gasto_columns={row['name'] for row in c.execute('PRAGMA table_info(gastos_operativos)')}
-    for name, definition in [('concepto_id','INTEGER REFERENCES conceptos_gasto(id)'),('proveedor_id','INTEGER REFERENCES proveedores(id)'),('vehiculo_id','INTEGER REFERENCES vehiculos(id) ON DELETE SET NULL'),('referencia','TEXT'),('observaciones','TEXT')]:
+    for name, definition in [('concepto_id','INTEGER REFERENCES conceptos_gasto(id)'),('proveedor_id','INTEGER REFERENCES proveedores(id)'),('vehiculo_id','INTEGER REFERENCES vehiculos(id) ON DELETE SET NULL'),('referencia','TEXT'),('observaciones','TEXT'),('es_caja_chica','INTEGER NOT NULL DEFAULT 0')]:
         if name not in gasto_columns:
             c.execute(f'ALTER TABLE gastos_operativos ADD COLUMN {name} {definition}')
     c.execute('CREATE INDEX IF NOT EXISTS ix_gastos_operativos_fecha ON gastos_operativos(fecha DESC,id DESC)')
+    # Fondo separado para desembolsos menores. El dinero se traslada una sola
+    # vez desde Caja y bancos; luego cada gasto acredita Caja chica, evitando
+    # rebajar el banco nuevamente por el mismo efectivo.
+    c.execute('''CREATE TABLE IF NOT EXISTS caja_chica_movimientos(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        fecha TEXT NOT NULL,
+        tipo TEXT NOT NULL CHECK(tipo IN ('Fondo','Gasto')),
+        monto REAL NOT NULL CHECK(monto>0),
+        descripcion TEXT,
+        banco TEXT,
+        referencia TEXT,
+        gasto_operativo_id INTEGER UNIQUE REFERENCES gastos_operativos(id) ON DELETE SET NULL,
+        creado_en TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    )''')
+    c.execute('CREATE INDEX IF NOT EXISTS ix_caja_chica_movimientos_fecha ON caja_chica_movimientos(fecha DESC,id DESC)')
     # Se proponen cuentas iniciales del catálogo actual. La asignación es
     # editable desde el maestro y no se reemplaza si el usuario ya la cambió.
     conceptos_iniciales=(
@@ -1054,6 +1070,9 @@ def init_db(sync_history=True):
     c.execute('''INSERT OR IGNORE INTO cuentas_contables
         (codigo,cuenta,tipo,grupo,naturaleza,acepta_movimiento,requiere_activo,requiere_centro_costo,activo)
         VALUES('1107','Anticipos a proveedores','Activo','Activo circulante','Deudora',1,0,0,1)''')
+    c.execute('''INSERT OR IGNORE INTO cuentas_contables
+        (codigo,cuenta,tipo,grupo,naturaleza,acepta_movimiento,requiere_activo,requiere_centro_costo,activo)
+        VALUES('1108','Caja chica','Activo','Activo circulante','Deudora',1,0,0,1)''')
     # Planillas: las bonificaciones se presentan y contabilizan por separado
     # de las comisiones (6102) y de los sueldos/salarios.
     c.execute('''INSERT OR IGNORE INTO cuentas_contables
@@ -1189,7 +1208,7 @@ def desglose_costo_consolidado(c, vehiculo_id):
 CUENTAS_AUTOMATICAS={
     'caja_bancos':'1101','cxc':'1102','inventario_dpv':'1103',
     'inventario_taller':'1104','inventario_transito':'1105',
-    'cxp':'2101','anticipos_proveedores':'1107','ingresos_venta':'4101','otros_ingresos':'4190','costo_ventas':'5101'
+    'cxp':'2101','anticipos_proveedores':'1107','caja_chica':'1108','ingresos_venta':'4101','otros_ingresos':'4190','costo_ventas':'5101'
 }
 
 def cuenta_contable_id(c, clave):
@@ -2370,6 +2389,7 @@ def post_gasto_operativo():
         return jsonify(error='La forma de pago no es válida.'),400
     if forma_pago!='Efectivo' and not banco:
         return jsonify(error='Seleccione el banco desde el que se realizó el pago.'),400
+    es_caja_chica=forma_pago=='Efectivo' and data.get('es_caja_chica') in (True,1,'1','true','True','on')
     total=round(subtotal+isv,2); c=db()
     concepto=c.execute('''SELECT cg.id,cg.nombre,cg.cuenta_id,cc.activo,cc.acepta_movimiento
         FROM conceptos_gasto cg JOIN cuentas_contables cc ON cc.id=cg.cuenta_id
@@ -2393,23 +2413,32 @@ def post_gasto_operativo():
     proveedor=c.execute('SELECT id FROM proveedores WHERE nombre=?',(proveedor_nombre,)).fetchone()
     isv_cuenta=c.execute("SELECT id FROM cuentas_contables WHERE codigo='1106' AND activo=1 AND acepta_movimiento=1").fetchone()
     try:
-        caja_id=cuenta_contable_id(c,'caja_bancos')
+        caja_id=cuenta_contable_id(c,'caja_chica' if es_caja_chica else 'caja_bancos')
+        if es_caja_chica:
+            disponible=c.execute("""SELECT COALESCE(SUM(CASE WHEN tipo='Fondo' THEN monto ELSE -monto END),0)
+                FROM caja_chica_movimientos""").fetchone()[0]
+            if round(float(disponible or 0),2)+0.01<total:
+                raise ValueError(f'El saldo disponible de Caja chica es {float(disponible or 0):,.2f}; no cubre este pago de {total:,.2f}.')
         if isv and not isv_cuenta:
             raise ValueError('No existe la cuenta activa 1106 · ISV Acreditable.')
         cur=c.execute('''INSERT INTO gastos_operativos(concepto_id,proveedor_id,vehiculo_id,fecha,categoria,clasificacion,proveedor,
-            documento,subtotal,isv,total,forma_pago,banco,origen_clave,referencia,observaciones)
-            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',
+            documento,subtotal,isv,total,forma_pago,banco,origen_clave,referencia,observaciones,es_caja_chica)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',
             (concepto_id,proveedor['id'] if proveedor else None,vehiculo_id,fecha,concepto['nombre'],'Gasto operativo',proveedor_nombre,
              (data.get('documento') or '').strip() or None,subtotal,isv,total,forma_pago,banco or None,
-             f'gasto_operativo:{uuid.uuid4().hex}',referencia or None,(data.get('observaciones') or '').strip() or None))
+             f'gasto_operativo:{uuid.uuid4().hex}',referencia or None,(data.get('observaciones') or '').strip() or None,int(es_caja_chica)))
         gasto_id=cur.lastrowid
         lineas=[{'cuenta_id':concepto['cuenta_id'],'debe':subtotal,'haber':0}]
         if isv: lineas.append({'cuenta_id':isv_cuenta['id'],'debe':isv,'haber':0})
         lineas.append({'cuenta_id':caja_id,'debe':0,'haber':total})
-        descripcion=f"Pago de gasto · {concepto['nombre']} · {proveedor_nombre}"
+        descripcion=f"Pago de gasto{' con caja chica' if es_caja_chica else ''} · {concepto['nombre']} · {proveedor_nombre}"
         registrar_asiento(c,fecha,descripcion,'gasto_operativo',gasto_id,lineas,vehiculo_id)
-        medio,banco_movimiento=medio_caja(forma_pago,banco)
-        registrar_movimiento_caja(c,fecha,'Pago de gasto',medio,banco_movimiento,0,total,descripcion,'gasto_operativo',gasto_id)
+        if es_caja_chica:
+            c.execute('''INSERT INTO caja_chica_movimientos(fecha,tipo,monto,descripcion,referencia,gasto_operativo_id)
+                VALUES(?,?,?,?,?,?)''',(fecha,'Gasto',total,descripcion,referencia or None,gasto_id))
+        else:
+            medio,banco_movimiento=medio_caja(forma_pago,banco)
+            registrar_movimiento_caja(c,fecha,'Pago de gasto',medio,banco_movimiento,0,total,descripcion,'gasto_operativo',gasto_id)
         c.commit()
     except ValueError as error:
         c.rollback(); c.close(); return jsonify(error=str(error)),400
@@ -3302,6 +3331,52 @@ def registrar_cobro_cxc(cid):
     lineas=[{'cuenta_id':cuenta_contable_id(c,'caja_bancos'),'debe':monto},{'cuenta_id':cuenta_contable_id(c,'cxc'),'haber':monto}]
     registrar_asiento(c,fecha,descripcion,'cobro_cxc',cur.lastrowid,lineas)
     c.commit(); c.close(); return jsonify(ok=True,saldo=max(saldo,0),estado=estado),201
+
+@app.get('/api/caja-chica')
+def get_caja_chica():
+    desde,hasta=rango_reporte(); where,args=filtro_fechas('fecha',desde,hasta); c=db()
+    saldo=float(c.execute("""SELECT COALESCE(SUM(CASE WHEN tipo='Fondo' THEN monto ELSE -monto END),0)
+        FROM caja_chica_movimientos""").fetchone()[0] or 0)
+    sql='''SELECT cm.*,go.documento,go.proveedor,go.forma_pago
+        FROM caja_chica_movimientos cm
+        LEFT JOIN gastos_operativos go ON go.id=cm.gasto_operativo_id'''
+    if where: sql+=' WHERE '+' AND '.join(where)
+    movimientos=[dict(row) for row in c.execute(sql+' ORDER BY cm.fecha DESC,cm.id DESC',args).fetchall()]
+    c.close(); return jsonify(saldo=round(saldo,2),movimientos=movimientos)
+
+@app.post('/api/caja-chica/fondos')
+def post_fondo_caja_chica():
+    data=request.get_json(silent=True) or {}
+    try:
+        monto=round(float(data.get('monto') or 0),2)
+    except (TypeError,ValueError):
+        return jsonify(error='El monto debe ser numérico.'),400
+    fecha=(data.get('fecha') or '').strip(); forma_pago=(data.get('forma_pago') or '').strip()
+    banco=(data.get('banco') or '').strip(); referencia=(data.get('referencia') or '').strip()
+    descripcion=(data.get('descripcion') or '').strip() or 'Fondo de caja chica'
+    if monto<=0: return jsonify(error='El monto debe ser mayor que cero.'),400
+    try: datetime.fromisoformat(fecha)
+    except ValueError: return jsonify(error='La fecha no es válida.'),400
+    if forma_pago not in {'Efectivo','Transferencia','Depósito','Cheque','Tarjeta'}:
+        return jsonify(error='La forma de entrega no es válida.'),400
+    if forma_pago!='Efectivo' and not banco:
+        return jsonify(error='Seleccione el banco desde el cual se fondea la caja chica.'),400
+    c=db()
+    try:
+        cur=c.execute('''INSERT INTO caja_chica_movimientos(fecha,tipo,monto,descripcion,banco,referencia)
+            VALUES(?,?,?,?,?,?)''',(fecha,'Fondo',monto,descripcion,banco or None,referencia or None))
+        fondo_id=cur.lastrowid
+        asiento_descripcion=f'Fondo de caja chica · {descripcion}'
+        registrar_asiento(c,fecha,asiento_descripcion,'fondo_caja_chica',fondo_id,[
+            {'cuenta_id':cuenta_contable_id(c,'caja_chica'),'debe':monto},
+            {'cuenta_id':cuenta_contable_id(c,'caja_bancos'),'haber':monto},
+        ])
+        medio,banco_movimiento=medio_caja(forma_pago,banco)
+        registrar_movimiento_caja(c,fecha,'Fondo de caja chica',medio,banco_movimiento,0,monto,asiento_descripcion,'fondo_caja_chica',fondo_id)
+        c.commit()
+    except ValueError as error:
+        c.rollback(); c.close(); return jsonify(error=str(error)),400
+    c.close(); return jsonify(id=fondo_id,monto=monto),201
 
 @app.get('/api/caja')
 def caja():

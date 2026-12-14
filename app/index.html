@@ -2048,4 +2048,47 @@ savePortfolioPayment=async function(event){
   closePortfolioPayment();showNotice('Pago de CxP de costeo registrado correctamente.');
   await Promise.all([loadAccounting(),loadCash(),dash(),loadPortfolio()]);
 };
+/* Caja chica: fondo separado y desembolsos menores controlados. */
+document.head.insertAdjacentHTML('beforeend',`<style>
+.petty-cash-layout{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.4fr);gap:16px}.petty-cash-balance{font-size:2rem;font-weight:800;color:#175cd3;margin-top:5px}@media(max-width:900px){.petty-cash-layout{grid-template-columns:1fr}}
+</style>`);
+let expenseCashField=$('expenseBankField');
+if(expenseCashField&&!$('expensePettyCashField'))expenseCashField.insertAdjacentHTML('afterend',`<div id="expensePettyCashField" class="field"><label>Pago en efectivo</label><label style="font-size:14px;font-weight:600;color:#344054"><input name="es_caja_chica" type="checkbox" style="width:auto;margin-right:7px"> ¿Sale de Caja chica?</label><div class="sub">Se rebajará del fondo disponible de Caja chica, no de Caja y bancos.</div></div>`);
+const expensePaymentChangedWithPettyCash=expensePaymentChanged;
+expensePaymentChanged=function(){
+  expensePaymentChangedWithPettyCash();
+  let form=$('expenseForm'),field=$('expensePettyCashField');if(!form||!field)return;
+  let isCash=form.elements.forma_pago.value==='Efectivo';field.classList.toggle('hidden',!isCash);
+  if(!isCash)form.elements.es_caja_chica.checked=false;
+};
+const saveExpenseWithPettyCash=saveExpense;
+saveExpense=async function(event){
+  let form=event.target;
+  // FormData no incluye una casilla desmarcada; se envía explícitamente para
+  // que el servidor distinga efectivo normal de efectivo de caja chica.
+  if(form?.elements?.es_caja_chica){
+    event.preventDefault();
+    let data=Object.fromEntries(new FormData(form).entries());
+    data.concepto_id=Number(data.concepto_id);data.subtotal=Number(data.subtotal||0);data.isv=Number(data.isv||0);data.es_caja_chica=form.elements.es_caja_chica.checked;
+    let response=await fetch('/api/gastos-operativos',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)}),result=await response.json();
+    if(!response.ok)return showNotice(result.error||'No se pudo registrar el pago de gasto.','error');
+    showNotice(`Pago de gasto registrado por ${money(result.total)}. Se generó el asiento contable.`);form.reset();await loadExpenses();if(typeof loadCash==='function')void loadCash();if(typeof loadPettyCash==='function')void loadPettyCash();if(typeof loadAccounting==='function')void loadAccounting();return;
+  }
+  return saveExpenseWithPettyCash(event);
+};
+let expenseNavForPettyCash=$('expenseNavigation');
+if(expenseNavForPettyCash&&!$('pettyCashNavigation'))expenseNavForPettyCash.insertAdjacentHTML('afterend','<button id="pettyCashNavigation" onclick="go(\'pettyCash\',this)">💵 <span>Caja chica</span></button>');
+let financeNavGroup=[...document.querySelectorAll('.nav-group')].find(group=>group.textContent.includes('Finanzas'));
+let financeNavBody=financeNavGroup?.querySelector('.nav-group-body')||financeNavGroup;
+if(financeNavBody&&$('pettyCashNavigation'))financeNavBody.insertBefore($('pettyCashNavigation'),$('expenseNavigation')?.nextSibling||null);
+document.querySelector('main').insertAdjacentHTML('beforeend',`<section id="pettyCash" class="hidden"><div class="top"><div><h1>Caja chica</h1><div class="sub">Controle el fondo destinado a gastos menores y sus reposiciones.</div></div></div><div class="petty-cash-layout"><div class="panel"><div class="label">Saldo disponible</div><div id="pettyCashBalance" class="petty-cash-balance">L 0.00</div><div class="sub" style="margin-top:8px">El fondo se acredita desde Caja y bancos una vez; los gastos en efectivo lo reducen aquí.</div></div><form id="pettyCashFundForm" class="panel" onsubmit="savePettyCashFund(event)"><h2 style="margin-top:0">Fondear o reponer caja chica</h2><div class="formgrid"><div class="field"><label>Fecha *</label><input name="fecha" type="date" required></div><div class="field"><label>Monto *</label><input name="monto" type="number" min="0.01" step="0.01" required></div><div class="field"><label>Forma de entrega *</label><select name="forma_pago" onchange="pettyCashPaymentChanged()"><option>Efectivo</option><option>Transferencia</option><option>Depósito</option><option>Cheque</option><option>Tarjeta</option></select></div><div id="pettyCashBankField" class="field hidden"><label>Banco *</label><select name="banco"><option value="">Seleccione banco</option><option>BAC Credomatic</option><option>Banco Atlántida</option><option>Banpaís</option><option>Banco de Occidente</option><option>Davivienda</option><option>Ficohsa</option><option>LAFISE</option><option>Promerica</option><option>Otro banco</option></select></div><div class="field"><label>Referencia</label><input name="referencia" maxlength="80" placeholder="Cheque, transferencia, voucher..."></div><div class="field span2"><label>Descripción</label><input name="descripcion" maxlength="250" placeholder="Ej. Reposición semanal de caja chica"></div></div><div class="actions"><button class="primary">Registrar fondo</button></div></form></div><div class="panel wide-table"><div class="detailhead"><div><h2 style="margin:0">Movimientos de caja chica</h2><div class="sub">Los fondos aumentan el disponible; los gastos operativos marcados como caja chica lo reducen.</div></div><button class="btn2" type="button" onclick="loadPettyCash()">Actualizar</button></div><table><thead><tr><th>Fecha</th><th>Tipo</th><th>Descripción</th><th>Banco</th><th>Referencia</th><th>Entrada</th><th>Salida</th></tr></thead><tbody id="pettyCashBody"></tbody></table></div></section>`);
+function pettyCashPaymentChanged(){let form=$('pettyCashFundForm'),field=$('pettyCashBankField'),usesBank=form.elements.forma_pago.value!=='Efectivo';field.classList.toggle('hidden',!usesBank);form.elements.banco.required=usesBank;if(!usesBank)form.elements.banco.value=''}
+function resetPettyCashFundForm(){let form=$('pettyCashFundForm');if(!form)return;form.reset();form.elements.fecha.value=new Date().toISOString().slice(0,10);pettyCashPaymentChanged()}
+async function loadPettyCash(){try{let data=await get('/api/caja-chica');$('pettyCashBalance').textContent=money(data.saldo);$('pettyCashBody').innerHTML=(data.movimientos||[]).map(row=>`<tr><td>${esc(row.fecha)}</td><td><span class="pill">${esc(row.tipo)}</span></td><td>${esc(row.descripcion||'—')}</td><td>${esc(row.banco||'—')}</td><td>${esc(row.referencia||'—')}</td><td>${row.tipo==='Fondo'?money(row.monto):'—'}</td><td>${row.tipo==='Gasto'?money(row.monto):'—'}</td></tr>`).join('')||'<tr><td colspan="7" class="sub">Aún no hay movimientos de Caja chica.</td></tr>';resetPettyCashFundForm()}catch(error){console.error(error);showNotice('No fue posible cargar Caja chica.','error')}}
+async function savePettyCashFund(event){event.preventDefault();let form=event.target,data=Object.fromEntries(new FormData(form).entries());data.monto=Number(data.monto||0);let response=await fetch('/api/caja-chica/fondos',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)}),result=await response.json();if(!response.ok)return showNotice(result.error||'No fue posible registrar el fondo.','error');showNotice(`Fondo de Caja chica registrado por ${money(result.monto)}.`);await Promise.all([loadPettyCash(),loadCash?.(),loadAccounting?.()])}
+const goWithPettyCash=go;
+go=function(id,button){goWithPettyCash(id,button);if(id==='pettyCash')void loadPettyCash()};
+accessModules.push(['caja_chica','Caja chica']);
+const accessModuleForNavigationWithPettyCash=accessModuleForNavigation;
+accessModuleForNavigation=function(id){return id==='pettyCash'?'caja_chica':accessModuleForNavigationWithPettyCash(id)};
 </script></body></html>
