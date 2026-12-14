@@ -843,7 +843,30 @@ def init_db(sync_history=True):
         gasto_operativo_id INTEGER UNIQUE REFERENCES gastos_operativos(id) ON DELETE SET NULL,
         creado_en TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
     )''')
+    caja_chica_columns={row['name'] for row in c.execute('PRAGMA table_info(caja_chica_movimientos)')}
+    if 'reembolso_id' not in caja_chica_columns:
+        c.execute('ALTER TABLE caja_chica_movimientos ADD COLUMN reembolso_id INTEGER')
     c.execute('CREATE INDEX IF NOT EXISTS ix_caja_chica_movimientos_fecha ON caja_chica_movimientos(fecha DESC,id DESC)')
+    c.execute('''CREATE TABLE IF NOT EXISTS reembolsos_caja_chica(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        fecha_solicitud TEXT NOT NULL,
+        monto REAL NOT NULL CHECK(monto>0),
+        descripcion TEXT,
+        estado TEXT NOT NULL DEFAULT 'Enviado' CHECK(estado IN ('Enviado','Pagado')),
+        fecha_pago TEXT,
+        forma_pago TEXT,
+        banco TEXT,
+        referencia TEXT,
+        movimiento_caja_chica_id INTEGER UNIQUE REFERENCES caja_chica_movimientos(id),
+        creado_en TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    )''')
+    c.execute('''CREATE TABLE IF NOT EXISTS reembolsos_caja_chica_detalle(
+        reembolso_id INTEGER NOT NULL REFERENCES reembolsos_caja_chica(id) ON DELETE CASCADE,
+        gasto_operativo_id INTEGER NOT NULL UNIQUE REFERENCES gastos_operativos(id),
+        monto REAL NOT NULL CHECK(monto>0),
+        PRIMARY KEY(reembolso_id,gasto_operativo_id)
+    )''')
+    c.execute('CREATE INDEX IF NOT EXISTS ix_reembolsos_caja_chica_estado ON reembolsos_caja_chica(estado,fecha_solicitud DESC)')
     # Se proponen cuentas iniciales del catálogo actual. La asignación es
     # editable desde el maestro y no se reemplaza si el usuario ya la cambió.
     conceptos_iniciales=(
@@ -3344,6 +3367,64 @@ def get_caja_chica():
     movimientos=[dict(row) for row in c.execute(sql+' ORDER BY cm.fecha DESC,cm.id DESC',args).fetchall()]
     c.close(); return jsonify(saldo=round(saldo,2),movimientos=movimientos)
 
+@app.get('/api/caja-chica/gastos-pendientes-reembolso')
+def get_gastos_pendientes_reembolso_caja_chica():
+    c=db()
+    rows=[dict(row) for row in c.execute('''SELECT go.id,go.fecha,go.documento,go.proveedor,go.total,
+        COALESCE(cg.nombre,go.categoria) concepto
+        FROM gastos_operativos go
+        LEFT JOIN conceptos_gasto cg ON cg.id=go.concepto_id
+        LEFT JOIN reembolsos_caja_chica_detalle rd ON rd.gasto_operativo_id=go.id
+        WHERE go.es_caja_chica=1 AND rd.gasto_operativo_id IS NULL
+        ORDER BY go.fecha,go.id''').fetchall()]
+    c.close(); return jsonify(rows)
+
+@app.get('/api/caja-chica/reembolsos')
+def get_reembolsos_caja_chica():
+    c=db()
+    rows=[dict(row) for row in c.execute('''SELECT r.*,COUNT(rd.gasto_operativo_id) facturas,
+        GROUP_CONCAT(COALESCE(go.documento,'Sin factura'),' · ') documentos
+        FROM reembolsos_caja_chica r
+        JOIN reembolsos_caja_chica_detalle rd ON rd.reembolso_id=r.id
+        JOIN gastos_operativos go ON go.id=rd.gasto_operativo_id
+        GROUP BY r.id ORDER BY CASE r.estado WHEN 'Enviado' THEN 0 ELSE 1 END,r.fecha_solicitud DESC,r.id DESC''').fetchall()]
+    c.close(); return jsonify(rows)
+
+@app.post('/api/caja-chica/reembolsos')
+def post_reembolso_caja_chica():
+    data=request.get_json(silent=True) or {}
+    fecha=(data.get('fecha_solicitud') or '').strip(); descripcion=(data.get('descripcion') or '').strip()
+    gasto_ids=data.get('gasto_ids') or []
+    if not isinstance(gasto_ids,list) or not gasto_ids:
+        return jsonify(error='Seleccione al menos una factura para el reembolso.'),400
+    try:
+        gasto_ids=[int(item) for item in gasto_ids]
+        if len(gasto_ids)!=len(set(gasto_ids)): raise ValueError
+        datetime.fromisoformat(fecha)
+    except (TypeError,ValueError):
+        return jsonify(error='La fecha o las facturas seleccionadas no son válidas.'),400
+    c=db()
+    try:
+        placeholders=','.join('?' for _ in gasto_ids)
+        gastos=c.execute(f'''SELECT go.id,go.total FROM gastos_operativos go
+            LEFT JOIN reembolsos_caja_chica_detalle rd ON rd.gasto_operativo_id=go.id
+            WHERE go.id IN ({placeholders}) AND go.es_caja_chica=1 AND rd.gasto_operativo_id IS NULL''',gasto_ids).fetchall()
+        if len(gastos)!=len(gasto_ids):
+            raise ValueError('Una o más facturas ya fueron incluidas en otro reembolso o no pertenecen a Caja chica.')
+        monto=round(sum(float(row['total'] or 0) for row in gastos),2)
+        if monto<=0: raise ValueError('El reembolso debe tener un monto mayor que cero.')
+        cur=c.execute('''INSERT INTO reembolsos_caja_chica(fecha_solicitud,monto,descripcion)
+            VALUES(?,?,?)''',(fecha,monto,descripcion or None))
+        reembolso_id=cur.lastrowid
+        c.executemany('''INSERT INTO reembolsos_caja_chica_detalle(reembolso_id,gasto_operativo_id,monto)
+            VALUES(?,?,?)''',[(reembolso_id,row['id'],round(float(row['total'] or 0),2)) for row in gastos])
+        c.commit()
+    except ValueError as error:
+        c.rollback(); c.close(); return jsonify(error=str(error)),400
+    except sqlite3.IntegrityError:
+        c.rollback(); c.close(); return jsonify(error='Una de las facturas ya fue incluida en otro reembolso.'),409
+    c.close(); return jsonify(id=reembolso_id,monto=monto,estado='Enviado'),201
+
 @app.post('/api/caja-chica/fondos')
 def post_fondo_caja_chica():
     data=request.get_json(silent=True) or {}
@@ -3354,6 +3435,9 @@ def post_fondo_caja_chica():
     fecha=(data.get('fecha') or '').strip(); forma_pago=(data.get('forma_pago') or '').strip()
     banco=(data.get('banco') or '').strip(); referencia=(data.get('referencia') or '').strip()
     descripcion=(data.get('descripcion') or '').strip() or 'Fondo de caja chica'
+    reembolso_id=data.get('reembolso_id')
+    try: reembolso_id=int(reembolso_id) if reembolso_id not in (None,'') else None
+    except (TypeError,ValueError): return jsonify(error='El reembolso seleccionado no es válido.'),400
     if monto<=0: return jsonify(error='El monto debe ser mayor que cero.'),400
     try: datetime.fromisoformat(fecha)
     except ValueError: return jsonify(error='La fecha no es válida.'),400
@@ -3363,6 +3447,13 @@ def post_fondo_caja_chica():
         return jsonify(error='Seleccione el banco desde el cual se fondea la caja chica.'),400
     c=db()
     try:
+        reembolso=None
+        if reembolso_id:
+            reembolso=c.execute("SELECT * FROM reembolsos_caja_chica WHERE id=? AND estado='Enviado'",(reembolso_id,)).fetchone()
+            if not reembolso: raise ValueError('El reembolso seleccionado ya fue pagado o no existe.')
+            if abs(float(reembolso['monto'])-monto)>0.01:
+                raise ValueError('El monto debe coincidir con el reembolso pendiente seleccionado.')
+            if not data.get('descripcion'): descripcion=f"Reembolso de caja chica #{reembolso_id}"
         cur=c.execute('''INSERT INTO caja_chica_movimientos(fecha,tipo,monto,descripcion,banco,referencia)
             VALUES(?,?,?,?,?,?)''',(fecha,'Fondo',monto,descripcion,banco or None,referencia or None))
         fondo_id=cur.lastrowid
@@ -3373,6 +3464,10 @@ def post_fondo_caja_chica():
         ])
         medio,banco_movimiento=medio_caja(forma_pago,banco)
         registrar_movimiento_caja(c,fecha,'Fondo de caja chica',medio,banco_movimiento,0,monto,asiento_descripcion,'fondo_caja_chica',fondo_id)
+        if reembolso:
+            c.execute('''UPDATE reembolsos_caja_chica
+                SET estado='Pagado',fecha_pago=?,forma_pago=?,banco=?,referencia=?,movimiento_caja_chica_id=? WHERE id=?''',
+                (fecha,forma_pago,banco or None,referencia or None,fondo_id,reembolso_id))
         c.commit()
     except ValueError as error:
         c.rollback(); c.close(); return jsonify(error=str(error)),400
