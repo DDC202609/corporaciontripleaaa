@@ -3385,7 +3385,8 @@ def get_caja_chica():
     desde,hasta=rango_reporte(); where,args=filtro_fechas('fecha',desde,hasta); c=db()
     saldo=float(c.execute("""SELECT COALESCE(SUM(CASE WHEN tipo='Fondo' THEN monto ELSE -monto END),0)
         FROM caja_chica_movimientos""").fetchone()[0] or 0)
-    sql='''SELECT cm.*,go.documento,go.proveedor,go.forma_pago
+    sql='''SELECT cm.*,go.documento,go.proveedor,go.forma_pago,
+        COALESCE(NULLIF(go.documento,''),NULLIF(go.referencia,''),NULLIF(cm.referencia,'')) referencia_mostrada
         FROM caja_chica_movimientos cm
         LEFT JOIN gastos_operativos go ON go.id=cm.gasto_operativo_id'''
     if where: sql+=' WHERE '+' AND '.join(where)
@@ -3470,6 +3471,10 @@ def post_fondo_caja_chica():
         return jsonify(error='La forma de entrega no es válida.'),400
     if forma_pago!='Efectivo' and not banco:
         return jsonify(error='Seleccione el banco desde el cual se fondea la caja chica.'),400
+    # El fondo inicial/manual se reserva al responsable autorizado. Los demás
+    # ingresos deben provenir de un reembolso previamente enviado y aprobado.
+    if not reembolso_id and nivel_actualizacion_costeo()!='total':
+        return jsonify(error='Debe seleccionar un reembolso pendiente para registrar el fondeo de Caja chica.'),403
     c=db()
     try:
         reembolso=None
@@ -4904,6 +4909,112 @@ def actualizar_vendedor_venta(sid):
         c.close(); return jsonify(error='El nombre ingresado no corresponde a un vendedor activo.'),400
     c.execute('UPDATE ventas SET vendedor_id=? WHERE id=?',(seller['id'],sid))
     c.commit(); c.close(); return jsonify(ok=True,vendedor_id=seller['id'],vendedor_nombre=seller['nombre'])
+
+@app.put('/api/ventas/<int:sid>/cliente')
+def corregir_cliente_venta(sid):
+    """Corrige el cliente de una venta sin alterar otras boletas históricas.
+
+    Una venta apunta al maestro de clientes.  Por eso no se actualiza en sitio
+    el cliente anterior: si ese maestro se reutilizó en otras ventas, también
+    cambiarían sus documentos. Se reutiliza el cliente correcto si ya existe;
+    en caso contrario se crea una ficha nueva y se religa únicamente esta venta.
+    """
+    user=user_access(session.get('user_id')) if session.get('user_id') else None
+    if not user or not user.get('es_administrador'):
+        return jsonify(error='Solo un administrador puede corregir datos de cliente de una venta facturada.'),403
+    data=request.get_json(silent=True) or {}
+    nombre=' '.join(str(data.get('nombre') or '').split())
+    identidad=''.join(str(data.get('identidad') or '').split())
+    rtn=''.join(str(data.get('rtn') or '').split())
+    if not nombre or not identidad or not rtn:
+        return jsonify(error='Nombre, identidad y RTN son obligatorios.'),400
+    c=db()
+    try:
+        sale=c.execute('SELECT id,cliente_id FROM ventas WHERE id=?',(sid,)).fetchone()
+        if not sale:
+            return jsonify(error='Venta no encontrada.'),404
+        # Se evita una ficha duplicada cuando el comprador ya existe en el maestro.
+        cliente=c.execute('''SELECT id FROM clientes
+            WHERE tipo='Cliente' AND (identidad=? OR rtn=?)
+            ORDER BY id LIMIT 1''',(identidad,rtn)).fetchone()
+        if cliente:
+            cliente_id=cliente['id']
+            c.execute('UPDATE clientes SET nombre=?,identidad=?,rtn=? WHERE id=?',
+                      (nombre,identidad,rtn,cliente_id))
+        else:
+            cur=c.execute('''INSERT INTO clientes(nombre,identidad,rtn,tipo,condicion_pago,activo)
+                VALUES(?,?,?,'Cliente','Contado',1)''',(nombre,identidad,rtn))
+            cliente_id=cur.lastrowid
+        c.execute('UPDATE ventas SET cliente_id=? WHERE id=?',(cliente_id,sid))
+        c.commit()
+    except sqlite3.Error:
+        c.rollback()
+        raise
+    finally:
+        c.close()
+    return jsonify(ok=True,cliente_id=cliente_id,nombre=nombre,identidad=identidad,rtn=rtn)
+
+@app.post('/api/vehiculos/<int:vid>/ajustes-costo-postventa')
+def ajustar_costo_postventa(vid):
+    """Registra un costo omitido de una unidad ya vendida contra Caja y Bancos.
+
+    El costo original ya salió de Inventario al facturar. Por ello la corrección
+    posterior debita Costo de ventas (5101), acredita Caja y Bancos (1101) y
+    añade el comprobante al costo consolidado del VIN. No modifica inventario.
+    """
+    user=user_access(session.get('user_id')) if session.get('user_id') else None
+    if not user or not user.get('es_administrador'):
+        return jsonify(error='Solo un administrador puede registrar un ajuste de costo postventa.'),403
+    data=request.get_json(silent=True) or {}
+    try:
+        monto=round(float(data.get('monto')),2)
+    except (TypeError,ValueError):
+        return jsonify(error='El monto del ajuste es obligatorio.'),400
+    if monto<=0:
+        return jsonify(error='El monto del ajuste debe ser mayor que cero.'),400
+    fecha=(data.get('fecha') or datetime.now().strftime('%Y-%m-%d')).strip()
+    try:
+        datetime.fromisoformat(fecha)
+    except ValueError:
+        return jsonify(error='La fecha del ajuste no es válida.'),400
+    concepto=' '.join(str(data.get('concepto') or 'Pago omitido de costo postventa').split())
+    referencia=' '.join(str(data.get('referencia') or '').split())
+    c=db()
+    try:
+        vehicle=c.execute('SELECT id,vin,estado,ubicacion FROM vehiculos WHERE id=?',(vid,)).fetchone()
+        sale=c.execute('SELECT id,numero_transaccion,factura FROM ventas WHERE vehiculo_id=? ORDER BY id DESC LIMIT 1',(vid,)).fetchone()
+        if not vehicle:
+            return jsonify(error='Vehículo no encontrado.'),404
+        if vehicle['estado']!='Vendido' or not sale:
+            return jsonify(error='Este ajuste solo se permite para un vehículo vendido con su venta registrada.'),409
+        documento=referencia or f"AJUSTE-POSTVENTA-{sale['numero_transaccion'] or sale['id']}"
+        duplicate=c.execute('''SELECT id FROM costos_vehiculo WHERE vehiculo_id=? AND documento=?
+            AND categoria='Ajuste costo postventa' ''',(vid,documento)).fetchone()
+        if duplicate:
+            return jsonify(error='Ya existe un ajuste postventa con esta referencia para el vehículo.'),409
+        c.execute('BEGIN')
+        cur=c.execute('''INSERT INTO costos_vehiculo(vehiculo_id,fecha,concepto,categoria,monto,proveedor,documento,observaciones)
+            VALUES(?,?,?,?,?,?,?,?)''',(vid,fecha,concepto,'Ajuste costo postventa',monto,None,documento,
+            'Pago omitido regularizado contra Caja y Bancos; unidad ya vendida.'))
+        cost_id=cur.lastrowid
+        descripcion=f"Ajuste de costo postventa · {vehicle['vin']} · {sale['numero_transaccion'] or sale['factura'] or 'Venta'}"
+        asiento_id=registrar_asiento(c,fecha,descripcion,'ajuste_costo_postventa',cost_id,[
+            {'cuenta_id':cuenta_contable_id(c,'costo_ventas'),'debe':monto},
+            {'cuenta_id':cuenta_contable_id(c,'caja_bancos'),'haber':monto},
+        ],vid)
+        registrar_movimiento_caja(c,fecha,'Ajuste de costo postventa','Ajuste contable',None,0,monto,
+                                  descripcion,'ajuste_costo_postventa',cost_id)
+        total=costo_consolidado(c,vid)
+        add_movimiento(c,vid,fecha,'Ajuste de costo postventa',vehicle['estado'],vehicle['estado'],
+                       vehicle['ubicacion'],vehicle['ubicacion'],referencia=documento,
+                       observaciones=f'Costo omitido regularizado: {monto:.2f}. Costo consolidado: {total:.2f}')
+        c.commit()
+    except Exception:
+        c.rollback()
+        raise
+    finally:
+        c.close()
+    return jsonify(ok=True,costo_id=cost_id,asiento_id=asiento_id,costo_consolidado=total,documento=documento),201
 
 @app.get('/api/vehiculos/placa/<placa>')
 def get_vehiculo_placa(placa):
