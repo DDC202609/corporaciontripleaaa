@@ -3914,19 +3914,36 @@ def get_planilla_quincenal(payroll_id):
 
 @app.put('/api/planillas/quincenas/<int:payroll_id>/fecha-generacion')
 def actualizar_fecha_generacion_planilla(payroll_id):
-    """Corrige la fecha administrativa de generación sin tocar pago ni pólizas."""
+    """Corrige la fecha de generación y el período quincenal asociado.
+
+    El período se deriva siempre de la fecha indicada (1–15 o 16–fin de mes),
+    para impedir que una planilla aparezca con una quincena de otro mes.
+    """
     data=request.get_json(silent=True) or {}
     fecha=fecha_planilla(data.get('fecha_generacion'))
     if not fecha:
         return jsonify(error='Indique una fecha de generación válida.'),400
+    periodo=periodo_quincenal(fecha.isoformat())
+    if not periodo:
+        return jsonify(error='No se pudo determinar la quincena para la fecha indicada.'),400
+    periodo_inicio,periodo_fin=periodo
     c=db()
     try:
-        planilla=c.execute('SELECT id FROM planillas_quincenales WHERE id=?',(payroll_id,)).fetchone()
+        planilla=c.execute('SELECT id,estado FROM planillas_quincenales WHERE id=?',(payroll_id,)).fetchone()
         if not planilla:
             return jsonify(error='Planilla no encontrada.'),404
-        c.execute('UPDATE planillas_quincenales SET fecha_generacion=? WHERE id=?',(fecha.isoformat(),payroll_id))
+        if planilla['estado']=='Pagada':
+            return jsonify(error='No puede cambiar el período de una planilla pagada.'),400
+        duplicada=c.execute('''SELECT id FROM planillas_quincenales
+            WHERE periodo_inicio=? AND periodo_fin=? AND id<>?''',(periodo_inicio,periodo_fin,payroll_id)).fetchone()
+        if duplicada:
+            return jsonify(error='Ya existe otra planilla registrada para esa quincena.'),409
+        c.execute('''UPDATE planillas_quincenales
+            SET fecha_generacion=?,periodo_inicio=?,periodo_fin=? WHERE id=?''',
+            (fecha.isoformat(),periodo_inicio,periodo_fin,payroll_id))
         c.commit()
-        return jsonify(ok=True,id=payroll_id,fecha_generacion=fecha.isoformat())
+        return jsonify(ok=True,id=payroll_id,fecha_generacion=fecha.isoformat(),
+            periodo_inicio=periodo_inicio,periodo_fin=periodo_fin)
     finally:
         c.close()
 
