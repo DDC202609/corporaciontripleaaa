@@ -3989,7 +3989,12 @@ def registrar_comision_en_planilla(payroll_id):
         c.commit()
         row=c.execute('''SELECT cp.*,ep.nombre empleado_nombre,ep.numero_identidad FROM comisiones_planilla cp
             JOIN empleados_planilla ep ON ep.id=cp.empleado_id WHERE cp.id=?''',(commission_id,)).fetchone()
-        return jsonify(dict(row),actualizado=actualizado),200 if actualizado else 201
+        # jsonify no acepta argumentos posicionales y con nombre a la vez. El
+        # registro ya estaba confirmado, pero esa combinación producía un 500
+        # después del commit y hacía que la pantalla mostrara un falso error.
+        respuesta=dict(row)
+        respuesta['actualizado']=actualizado
+        return jsonify(respuesta),200 if actualizado else 201
     except ValueError as error:
         c.rollback(); return jsonify(error=str(error)),400
     finally:
