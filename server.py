@@ -3967,13 +3967,29 @@ def registrar_comision_en_planilla(payroll_id):
             return jsonify(error='El empleado no forma parte de esta planilla.'),400
         vincular_comisiones_historicas_planilla(c,payroll_id)
         inicializar_bonos_fijos_planilla(c,payroll_id)
-        cur=c.execute('''INSERT INTO comisiones_planilla(empleado_id,fecha,monto,bono,descripcion,planilla_id)
-            VALUES(?,?,?,?,?,?)''',(empleado_id,planilla['periodo_fin'],monto,bono,(data.get('descripcion') or '').strip() or None,payroll_id))
+        descripcion=(data.get('descripcion') or '').strip()
+        # Una corrección del mismo concepto no debe sumar una segunda vez. Se
+        # permite más de una comisión por empleado únicamente cuando se trata
+        # de conceptos/descripciones distintos dentro de la misma planilla.
+        existente=c.execute('''SELECT id FROM comisiones_planilla
+            WHERE planilla_id=? AND empleado_id=? AND COALESCE(descripcion,'')=?
+            ORDER BY id DESC LIMIT 1''',(payroll_id,empleado_id,descripcion)).fetchone()
+        if existente:
+            commission_id=existente['id']
+            c.execute('''UPDATE comisiones_planilla
+                SET fecha=?,monto=?,bono=?,descripcion=? WHERE id=?''',
+                (planilla['periodo_fin'],monto,bono,descripcion or None,commission_id))
+            actualizado=True
+        else:
+            cur=c.execute('''INSERT INTO comisiones_planilla(empleado_id,fecha,monto,bono,descripcion,planilla_id)
+                VALUES(?,?,?,?,?,?)''',(empleado_id,planilla['periodo_fin'],monto,bono,descripcion or None,payroll_id))
+            commission_id=cur.lastrowid
+            actualizado=False
         actualizar_variables_planilla(c,payroll_id)
         c.commit()
         row=c.execute('''SELECT cp.*,ep.nombre empleado_nombre,ep.numero_identidad FROM comisiones_planilla cp
-            JOIN empleados_planilla ep ON ep.id=cp.empleado_id WHERE cp.id=?''',(cur.lastrowid,)).fetchone()
-        return jsonify(dict(row)),201
+            JOIN empleados_planilla ep ON ep.id=cp.empleado_id WHERE cp.id=?''',(commission_id,)).fetchone()
+        return jsonify(dict(row),actualizado=actualizado),200 if actualizado else 201
     except ValueError as error:
         c.rollback(); return jsonify(error=str(error)),400
     finally:
