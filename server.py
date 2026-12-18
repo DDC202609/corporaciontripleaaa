@@ -4045,6 +4045,31 @@ def eliminar_comision_en_planilla(payroll_id, commission_id):
     finally:
         c.close()
 
+@app.delete('/api/planillas/quincenas/<int:payroll_id>/empleados/<int:employee_id>')
+def eliminar_empleado_de_planilla(payroll_id, employee_id):
+    """Retira a un empleado de una planilla aún no contabilizada.
+
+    Solo modifica el detalle de esa quincena; no reactiva ni cambia el estado
+    laboral del empleado maestro.
+    """
+    c=db()
+    try:
+        planilla=c.execute('SELECT estado FROM planillas_quincenales WHERE id=?',(payroll_id,)).fetchone()
+        if not planilla: return jsonify(error='Planilla no encontrada.'),404
+        if planilla['estado']!='Generada': return jsonify(error='La planilla ya está contabilizada y no admite cambios.'),409
+        detalle=c.execute('''SELECT id,empleado_nombre FROM planillas_quincenales_detalle
+            WHERE planilla_id=? AND empleado_id=?''',(payroll_id,employee_id)).fetchone()
+        if not detalle: return jsonify(error='El empleado no forma parte de esta planilla.'),404
+        c.execute('DELETE FROM comisiones_planilla WHERE planilla_id=? AND empleado_id=?',(payroll_id,employee_id))
+        c.execute('DELETE FROM planillas_quincenales_detalle WHERE id=?',(detalle['id'],))
+        actualizar_variables_planilla(c,payroll_id)
+        c.commit()
+        return jsonify(ok=True,empleado_nombre=detalle['empleado_nombre'])
+    except ValueError as error:
+        c.rollback(); return jsonify(error=str(error)),400
+    finally:
+        c.close()
+
 def lineas_reclasificacion_planilla(c, payroll_id):
     """Devuelve el ajuste que reclasifica el gasto ya pagado, sin tocar banco."""
     detalles=[dict(row) for row in c.execute('SELECT * FROM planillas_quincenales_detalle WHERE planilla_id=?',(payroll_id,)).fetchall()]
